@@ -1,0 +1,23 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zip/unzip if missing
+        run: |
+          if ! command -v zip >/dev/null || ! command -v unzip >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y zip unzip
+          fi
+      - name: ShellCheck
+        run: shellcheck output_logs_fixed.sh output_perf_fixed.sh tests/test_output_fixed.sh
+      - name: Regression tests
+        run: bash tests/test_output_fixed.sh
