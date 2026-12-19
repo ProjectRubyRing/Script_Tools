@@ -71,6 +71,36 @@ grep -Fq '変更がない' "$root/stderr"
 mv "$logs/last" "$root/"
 run_case logs 0
 [[ $(unzip -Z1 "$daily" | wc -l) == 2 ]]
+# 圧縮中（読み取り後、ZIP完成前）に同時刻・同サイズで差し替えられた入力も次回に反映する。
+real_zip=$(command -v zip)
+mkdir "$root/slow"
+printf 'abc' > "$logs/race"
+touch -d "@$((start + 100))" "$logs/race"
+cat > "$root/slow/zip" <<SLOW
+#!/bin/bash
+"$real_zip" "\$@" || exit
+for arg; do [[ \$arg == *.zip ]] && out=\$arg; done
+sleep 1.2
+printf 'XYZ' > "$logs/race"
+touch -d "@$((start + 100))" "$logs/race"
+sleep 1.2
+touch -- "\$out"
+SLOW
+chmod +x "$root/slow/zip"
+PATH="$root/slow:$PATH" run_case logs 0
+[[ $(unzip -p "$daily" race) == abc ]]
+run_case logs 0
+[[ $(unzip -p "$daily" race) == XYZ ]]
+# 検索後にローテーションなどで消えた入力は除外し、残りを保存する。作り直す経路で確認する。
+printf 'new' > "$logs/start"
+touch -d "@$start" "$logs/start"
+mkdir "$root/vanish"
+printf '#!/bin/bash\nrm -f -- "%s"\nexec "%s" "$@"\n' "$logs/race" "$real_zip" > "$root/vanish/zip"
+chmod +x "$root/vanish/zip"
+PATH="$root/vanish:$PATH" run_case logs 0
+[[ ! -e $logs/race ]]
+[[ $(unzip -Z1 "$daily" | sort | tr '\n' '/') == 'a * [1]/start/' ]]
+[[ $(unzip -p "$daily" start) == new ]]
 cp "$daily" "$root/before.zip"
 mkdir "$root/bin"
 printf '#!/bin/bash\nexit 18\n' > "$root/bin/zip"
@@ -91,7 +121,7 @@ cmp "$daily" "$root/before.zip"
     run_case logs 1
     grep -Fq 'ロック' "$root/stderr"
 ) 7< "$work"
-echo 'OK  当日境界・特殊文字・同一時刻の更新・再利用・検索失敗・圧縮失敗・0件・排他'
+echo 'OK  当日境界・特殊文字・同一時刻の更新・圧縮中の差し替え・消えた入力・再利用・検索失敗・圧縮失敗・0件・排他'
 
 front="$home/front_perf_all.zip"
 back="$home/back_perf_all.zip"
@@ -120,8 +150,22 @@ run_case perf 1
 grep -Fq 'シンボリックリンク' "$root/stderr"
 cmp "$front" "$root/front.zip"
 mv "$logs/front/logs/a b" "$root/previous-perf"
+cp -p "$back" "$root/back.zip"
+sleep 1
 run_case perf 12
 cmp "$front" "$root/front.zip"
+# フロントが0件でもバックは収集し、最後に終了コード 12 を返す。
+grep -Fq '[バック 完了]' "$root/stderr"
+grep -Fq 'バック性能計測ファイル収集処理が正常に終了しました。' "$root/stdout"
+[[ $(grep -cF 'フロント性能計測ファイル収集処理が正常に完了しました。' "$root/stdout") == 0 ]]
+grep -Fq 'perf がない区分: フロント' "$root/stderr"
+[[ $(stat -c %Y "$back") -gt $(stat -c %Y "$root/back.zip") ]]
+unzip -tqq "$back"
+mv "$logs/back/logs/xy" "$root/previous-back"
+run_case perf 12
+grep -Fq 'perf がない区分: フロント バック' "$root/stderr"
+cmp "$front" "$root/front.zip"
+mv "$root/previous-back" "$logs/back/logs/xy"
 mkdir -p "$logs/front/logs/a_b/perf" "$logs/front/logs/a/b/perf"
 run_case perf 1
 grep -Fq '重複' "$root/stderr"

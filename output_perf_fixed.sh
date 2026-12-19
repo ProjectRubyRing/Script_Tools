@@ -8,6 +8,8 @@ readonly home=/home/spfai001
 readonly work="$home/work"
 stage=
 phase=準備
+# perf が見つからなかった区分。もう一方の区分は収集を続け、最後に終了コード 12 を返す。
+empty=()
 SECONDS=0
 
 # 進捗は標準エラーだけに表示する。工程が変わらない間も経過時間を知らせる。
@@ -80,7 +82,8 @@ collect() {
     total=${#names[@]}
     if (( total == 0 )); then
         printf '%s/logs に perf がないため、%s は更新しません。\n' "$side" "$archive" >&2
-        exit 12
+        empty+=("$label")
+        return 0
     fi
 
     for name in "${names[@]}"; do
@@ -131,7 +134,15 @@ fi
 stage=$(mktemp -d "$home/.perf.XXXXXXXX")
 
 collect front フロント
-echo "フロント性能計測ファイル収集処理が正常に完了しました。"
+if (( ${#empty[@]} == 0 )); then
+    echo "フロント性能計測ファイル収集処理が正常に完了しました。"
+fi
 echo "バック性能計測ファイル収集処理を開始します。"
 collect back バック
-echo "バック性能計測ファイル収集処理が正常に終了しました。"
+if [[ ${empty[*]-} != *バック* ]]; then
+    echo "バック性能計測ファイル収集処理が正常に終了しました。"
+fi
+if (( ${#empty[@]} > 0 )); then
+    progress "[対象0件] perf がない区分: ${empty[*]}"
+    exit 12
+fi

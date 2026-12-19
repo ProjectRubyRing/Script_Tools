@@ -68,8 +68,9 @@ stage=$(mktemp -d "$work/.logs.XXXXXXXX")
 printf -v today '%(%F)T' -1
 pending="$stage/logs_today.zip"
 
-# zip -FS は更新日時とサイズが一致すると旧データを使う。前回作成と同じ秒以降に
+# zip -FS は更新日時とサイズが一致すると旧データを使う。前回の検索開始と同じ秒以降に
 # 状態が変わった入力があれば、更新日時を戻した同サイズの差し替えも含めて作り直す。
+# 前回ZIPの更新日時には、そのZIPを作った回の検索開始時刻を記録している。
 check_changes=(-true)
 if [[ -f $output && ! -L $output ]]; then
     previous=$(stat -c '%Y %a %U' "$output")
@@ -80,8 +81,12 @@ if [[ -f $output && ! -L $output ]]; then
 fi
 
 progress "[2/4] $today に更新されたファイルを /mnt/logs から検索しています"
+# 圧縮中に書き換わった入力を次回に検出できるよう、ZIP完成時刻ではなく検索開始時刻を残す。
+printf -v started '%(%s)T' -1
 # -newermt は「より後」。両端を 1 ns 戻し、当日 0 時以上・翌日 0 時未満にする。
 # zip -@ は行単位なので、改行・復帰文字を含むパスは NUL 区切りで別に渡す。
+# zip には -MM を付けない。検索後にローテーションで消えた入力は警告なしに除外し、
+# 読み取れない入力は従来どおり終了コード 18 で失敗させる。
 find . -type f -newermt "$today -0.000000001 sec" ! -newermt "$today +1 day -0.000000001 sec" \
     "${check_changes[@]}" \
     \( -path $'*[\r\n]*' -fprint0 "$stage/special" -o -print \) > "$stage/files"
@@ -98,16 +103,16 @@ fi
 unchanged=false
 if [[ -e $stage/changed && ! -s $stage/changed && ! -s $stage/special ]]; then
     progress "[3/4] $count 件を前回のZIPと照合しています"
-    zip -q -MM -nw -y -FS "$output" --out "$pending" -@ < "$stage/files"
+    zip -q -nw -y -FS "$output" --out "$pending" -@ < "$stage/files"
     # Info-ZIP は -FS で変更がないと --out のファイルを生成しない。
     if [[ ! -e $pending ]]; then unchanged=true; fi
 else
     progress "[3/4] $count 件を logs_today.zip に圧縮しています"
     if [[ -s $stage/files ]]; then
-        zip -q -MM -nw -y "$pending" -@ < "$stage/files"
+        zip -q -nw -y "$pending" -@ < "$stage/files"
     fi
     if [[ -s $stage/special ]]; then
-        xargs -0 zip -q -MM -nw -y "$pending" < "$stage/special"
+        xargs -0 zip -q -nw -y "$pending" < "$stage/special"
     fi
 fi
 
@@ -116,6 +121,7 @@ if [[ $unchanged == true ]]; then
     bytes=$(stat -c %s "$output")
 else
     progress '[4/4] 所有者とアクセス権を設定して保存しています'
+    touch -d "@$started" -- "$pending"
     chmod 600 "$pending"
     chown -h "$owner" "$work" "$pending"
     bytes=$(stat -c %s "$pending")
