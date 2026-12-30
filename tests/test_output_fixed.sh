@@ -21,9 +21,10 @@ for script in output_{logs,perf}_fixed.sh; do
     fi
 done
 
+# run_case 種別 期待する終了コード [スクリプトの引数...]
 run_case() {
     local status=0
-    bash "$root/output_$1_fixed.sh" > "$root/stdout" 2> "$root/stderr" || status=$?
+    bash "$root/output_$1_fixed.sh" "${@:3}" > "$root/stdout" 2> "$root/stderr" || status=$?
     if (( status != $2 )); then
         cat "$root/stdout" "$root/stderr" >&2
         printf '%s の終了コードは %d、期待値は %d\n' "$1" "$status" "$2" >&2
@@ -178,3 +179,187 @@ run_case perf 0
 [[ -f "$work/front/$inner" ]]
 unzip -tqq "$front"
 echo 'OK  個別・集約ZIP、空ディレクトリ、過去分の除外、リンク、名前の衝突'
+
+# ここからは日付・期間の指定。引数を付けた回が、引数なしの保存先を変えないことも確かめる。
+file_at() {
+    mkdir -p -- "$(dirname -- "$logs/$2")"
+    printf '%s' "$2" > "$logs/$2"
+    touch -d "$1" -- "$logs/$2"
+}
+members() { unzip -Z1 "$1" | sort | tr '\n' '/'; }
+snapshot() { command -p find "$home" -printf '%p %i %s %T@ %C@\n' | sort; }
+mv "$logs" "$root/previous-date"
+mkdir "$logs"
+cp "$daily" "$root/before.zip"
+yesterday=$(date -d "$today -1 day" +%F)
+tomorrow=$(date -d "$today +1 day" +%F)
+
+snapshot > "$root/home-before"
+rejected() {
+    local script
+    for script in logs perf; do
+        run_case "$script" 2 "$@"
+        [[ ! -s $root/stdout ]]
+        grep -Fq '使い方: bash output_' "$root/stderr"
+    done
+}
+rejected 2025-12-25
+rejected ''
+rejected --unknown
+rejected --date=2025-12-25
+rejected --date
+rejected --from
+rejected --from 2025-12-25 2025-12-26
+rejected --date 2025-12-25 --from 2025-12-25
+for bad in '' yesterday 20251225 2025-1-1 '2025-12-25 ' '2025-12-25 12:00' \
+    2025-02-29 2025-04-31 2025-13-01 2025-00-10 "$tomorrow"; do
+    rejected --date "$bad"
+    rejected --from "$bad"
+done
+for script in logs perf; do
+    for option in -h --help; do
+        run_case "$script" 0 "$option"
+        grep -Fq -- '--from YYYY-MM-DD' "$root/stdout"
+        [[ ! -s $root/stderr ]]
+    done
+done
+snapshot | cmp "$root/home-before"
+echo 'OK  不正な引数・存在しない日付・未来の日付の拒否と、使い方の表示'
+
+# うるう日、月末、年末年始の両端を 1 ns 単位で確かめる。
+for day in 2024-02-29 2025-02-28 2025-04-30 2025-12-31 2026-01-01; do
+    next=$(date -d "$day +1 day" +%F)
+    file_at "$(date -d "$day -1 day" +%F) 23:59:59.999999999" "$day/before"
+    file_at "$day 00:00:00" "$day/first"
+    file_at "$day 23:59:59.999999999" "$day/last"
+    file_at "$next 00:00:00" "$day/after"
+done
+for day in 2024-02-29 2025-02-28 2025-04-30; do
+    run_case logs 0 --date "$day"
+    [[ $(members "$work/logs_$day.zip") == "$day/first/$day/last/" ]]
+    [[ $(stat -c '%a %u' "$work/logs_$day.zip") == "600 $uid" ]]
+    grep -Fq "$day に更新された" "$root/stderr"
+done
+run_case logs 0 --date 2025-12-31
+[[ $(members "$work/logs_2025-12-31.zip") == '2025-12-31/first/2025-12-31/last/2026-01-01/before/' ]]
+run_case logs 0 --date 2026-01-01
+[[ $(members "$work/logs_2026-01-01.zip") == '2025-12-31/after/2026-01-01/first/2026-01-01/last/' ]]
+run_case logs 12 --date 2025-07-01
+[[ ! -e $work/logs_2025-07-01.zip ]]
+cmp "$daily" "$root/before.zip"
+
+file_at "$yesterday 00:00:00" y-first
+file_at "$yesterday 23:59:59.999999999" y-last
+file_at "$today 00:00:00" t-first
+file_at "$today 23:59:59.999999999" $'t\nlast'
+file_at "$tomorrow 00:00:00" future
+run_case logs 0 --from "$yesterday"
+range="$work/logs_${yesterday}_to_$today.zip"
+[[ $(unzip -Z1 "$range" | wc -l) == 4 ]]
+grep -Fq "$yesterday から $today までに更新された" "$root/stderr"
+run_case logs 0 --from 2025-12-31
+[[ $(unzip -Z1 "$work/logs_2025-12-31_to_$today.zip" | wc -l) == 11 ]]
+[[ $(unzip -Z1 "$work/logs_2025-12-31_to_$today.zip" | grep -cE 'future|2025-12-31/before|2024-') == 0 ]]
+cmp "$daily" "$root/before.zip"
+# 当日を指定した回は、引数なしと同じファイルを日付入りの別名で保存する。
+run_case logs 0
+[[ $(unzip -Z1 "$daily" | wc -l) == 2 ]]
+cp -p "$daily" "$root/before.zip"
+for option in --date --from; do
+    rm -f -- "$work/logs_$today.zip"
+    run_case logs 0 "$option" "$today"
+    [[ $(members "$work/logs_$today.zip") == "$(members "$daily")" ]]
+done
+[[ ! -e $work/logs_${today}_to_$today.zip ]]
+cmp "$daily" "$root/before.zip"
+# 変更がなければ日付指定の回も前回のZIPを使い、過去の日付のまま差し替えた入力は作り直す。
+sleep 1
+run_case logs 0 --date 2025-04-30
+inode=$(stat -c %i "$work/logs_2025-04-30.zip")
+run_case logs 0 --date 2025-04-30
+grep -Fq '変更がない' "$root/stderr"
+[[ $(stat -c %i "$work/logs_2025-04-30.zip") == "$inode" ]]
+printf '2025-04-30/FIRST' > "$logs/2025-04-30/first"
+touch -d '2025-04-30 00:00:00' "$logs/2025-04-30/first"
+run_case logs 0 --date 2025-04-30
+[[ $(unzip -p "$work/logs_2025-04-30.zip" 2025-04-30/first) == 2025-04-30/FIRST ]]
+echo 'OK  ログの日付指定・期間指定・うるう日・月末・年末年始・当日指定・当日ZIPの保護'
+
+day=2025-12-31
+mv "$logs" "$root/previous-logs"
+file_at "$day 00:00:00" front/logs/mixed/perf/first.csv
+file_at "$day 23:59:59.999999999" 'front/logs/mixed/perf/s u b/last .csv'
+file_at '2026-01-01 00:00:00' front/logs/mixed/perf/after.csv
+file_at '2025-12-30 23:59:59.999999999' front/logs/mixed/perf/before.csv
+file_at "$today 00:00:00" front/logs/mixed/perf/today.csv
+file_at "$day 10:00:00" front/logs/mixed/perf/$'new\nline.csv'
+file_at "$day 10:00:00" front/logs/mixed/outside.csv
+file_at "$day 10:00:00" front/logs/stale/perf/old.csv
+file_at "$today 00:00:00" front/logs/append/perf/deep/append.csv
+file_at "$day 10:00:00" front/logs/removed/perf/old.csv
+file_at "$tomorrow 00:00:00" front/logs/future/perf/future.csv
+file_at "$day 10:00:00" back/logs/stale/perf/old.csv
+mkdir "$logs/front/logs/mixed/perf/empty"
+# 作成時に当日になったディレクトリの更新日時を過去に戻す。removed だけは、当日ファイルを消した直後の状態にする。
+command -p find "$logs" -depth -type d -exec touch -d "$day 12:00:00" {} +
+touch -d "$today 00:00:00" "$logs/front/logs/removed/perf"
+rm -rf -- "$work/front" "$work/back" "$front"
+cp -p "$back" "$root/back.zip"
+
+# 引数なし: 当日更新された perf だけを、過去のファイルや空ディレクトリも含めてディレクトリごと収集する。
+run_case perf 12
+[[ $(members "$front") == front_logs_append_perf.zip/front_logs_mixed_perf.zip/front_logs_removed_perf.zip/ ]]
+[[ $(unzip -Z1 "$work/front/front_logs_mixed_perf.zip" | wc -l) == 9 ]]
+unzip -Z1 "$work/front/front_logs_mixed_perf.zip" | grep -Fxq front/logs/mixed/perf/empty/
+grep -Fq "back/logs 以下に、$today に更新された perf ディレクトリがない" "$root/stderr"
+grep -Fq '対象の perf がない区分: バック' "$root/stderr"
+printf '%s\n' front/logs/{append,mixed,removed}/perf > "$root/expected"
+grep -x 'front/logs/[a-z]*/perf' "$root/stdout" | sort | cmp "$root/expected"
+cmp "$back" "$root/back.zip"
+cp -p "$front" "$root/front.zip"
+cp -p "$work/front/front_logs_mixed_perf.zip" "$root/mixed.zip"
+
+# --date: 指定日に更新された通常ファイルだけを、日付入りの保存先に収集する。
+run_case perf 0 --date "$day"
+dated="$home/front_perf_$day.zip"
+[[ $(members "$dated") == front_logs_mixed_perf.zip/front_logs_removed_perf.zip/front_logs_stale_perf.zip/ ]]
+[[ $(members "$home/back_perf_$day.zip") == back_logs_stale_perf.zip/ ]]
+[[ $(stat -c '%a %u' "$dated") == "600 $uid" ]]
+inner="$work/front/$day/front_logs_mixed_perf.zip"
+unzip -p "$dated" front_logs_mixed_perf.zip | cmp "$inner"
+[[ $(unzip -Z1 "$inner" | wc -l) == 3 ]]
+[[ $(unzip -p "$inner" front/logs/mixed/perf/first.csv) == front/logs/mixed/perf/first.csv ]]
+[[ $(unzip -p "$inner" 'front/logs/mixed/perf/s u b/last .csv') == 'front/logs/mixed/perf/s u b/last .csv' ]]
+unzip -p "$inner" | grep -Fxq 'line.csv'
+[[ $(unzip -Z1 "$inner" | grep -cE '/$|before|after|today|outside') == 0 ]]
+
+# --from: 指定日から当日までの通常ファイルを収集し、翌日以降の時刻のものは除く。
+run_case perf 0 --from "$day"
+range="$home/front_perf_${day}_to_$today.zip"
+[[ $(members "$range") == front_logs_append_perf.zip/front_logs_mixed_perf.zip/front_logs_removed_perf.zip/front_logs_stale_perf.zip/ ]]
+[[ $(unzip -Z1 "$work/front/${day}_to_$today/front_logs_mixed_perf.zip" | wc -l) == 5 ]]
+# 当日を指定した回は、ディレクトリごとではなく当日の通常ファイルだけになる。
+run_case perf 12 --date "$today"
+[[ $(members "$home/front_perf_$today.zip") == front_logs_append_perf.zip/front_logs_mixed_perf.zip/ ]]
+[[ $(unzip -Z1 "$work/front/$today/front_logs_mixed_perf.zip") == front/logs/mixed/perf/today.csv ]]
+[[ ! -e $home/back_perf_$today.zip && ! -e $work/back/$today ]]
+run_case perf 12 --date 2025-07-01
+[[ ! -e $home/front_perf_2025-07-01.zip && ! -e $work/front/2025-07-01 ]]
+cmp "$front" "$root/front.zip"
+cmp "$back" "$root/back.zip"
+cmp "$work/front/front_logs_mixed_perf.zip" "$root/mixed.zip"
+[[ $(command -p find "$work/front" -maxdepth 1 -name '*.zip' | wc -l) == 3 ]]
+
+# 一覧の作成後に消えたファイルは除外し、圧縮の失敗やリンクの保存先では前回のZIPを残す。
+printf '#!/bin/bash\nrm -f -- "%s"\nexec "%s" "$@"\n' "$logs/front/logs/mixed/perf/first.csv" "$real_zip" > "$root/vanish/zip"
+PATH="$root/vanish:$PATH" run_case perf 0 --date "$day"
+[[ $(unzip -Z1 "$inner" | wc -l) == 2 ]]
+cp -p "$dated" "$root/dated.zip"
+PATH="$root/bin:$PATH" run_case perf 18 --date "$day"
+cmp "$dated" "$root/dated.zip"
+mv "$work/front/$day" "$root/dated-dir"
+ln -s "$root/dated-dir" "$work/front/$day"
+run_case perf 1 --date "$day"
+grep -Fq '保存先がシンボリックリンク' "$root/stderr"
+cmp "$dated" "$root/dated.zip"
+echo 'OK  perf の当日ディレクトリ・日付指定・期間指定・保存先の分離・消えた入力・圧縮失敗・リンク'
