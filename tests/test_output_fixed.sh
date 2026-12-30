@@ -181,10 +181,14 @@ unzip -tqq "$front"
 echo 'OK  個別・集約ZIP、空ディレクトリ、過去分の除外、リンク、名前の衝突'
 
 # ここからは日付・期間の指定。引数を付けた回が、引数なしの保存先を変えないことも確かめる。
+# file_at 日付 first|last パス（その日の 0 時ちょうど、または翌日 0 時の 1 ns 前に更新されたファイルを作る）
 file_at() {
-    mkdir -p -- "$(dirname -- "$logs/$2")"
-    printf '%s' "$2" > "$logs/$2"
-    touch -d "$1" -- "$logs/$2"
+    local at
+    at=$(date -d "$1" +%s)
+    if [[ $2 == last ]]; then at="$(( $(date -d "$1 +1 day" +%s) - 1 )).999999999"; fi
+    mkdir -p -- "$(dirname -- "$logs/$3")"
+    printf '%s' "$3" > "$logs/$3"
+    touch -d "@$at" -- "$logs/$3"
 }
 members() { unzip -Z1 "$1" | sort | tr '\n' '/'; }
 snapshot() { command -p find "$home" -printf '%p %i %s %T@ %C@\n' | sort; }
@@ -229,10 +233,10 @@ echo 'OK  不正な引数・存在しない日付・未来の日付の拒否と�
 # うるう日、月末、年末年始の両端を 1 ns 単位で確かめる。
 for day in 2024-02-29 2025-02-28 2025-04-30 2025-12-31 2026-01-01; do
     next=$(date -d "$day +1 day" +%F)
-    file_at "$(date -d "$day -1 day" +%F) 23:59:59.999999999" "$day/before"
-    file_at "$day 00:00:00" "$day/first"
-    file_at "$day 23:59:59.999999999" "$day/last"
-    file_at "$next 00:00:00" "$day/after"
+    file_at "$(date -d "$day -1 day" +%F)" last "$day/before"
+    file_at "$day" first "$day/first"
+    file_at "$day" last "$day/last"
+    file_at "$next" first "$day/after"
 done
 for day in 2024-02-29 2025-02-28 2025-04-30; do
     run_case logs 0 --date "$day"
@@ -248,11 +252,11 @@ run_case logs 12 --date 2025-07-01
 [[ ! -e $work/logs_2025-07-01.zip ]]
 cmp "$daily" "$root/before.zip"
 
-file_at "$yesterday 00:00:00" y-first
-file_at "$yesterday 23:59:59.999999999" y-last
-file_at "$today 00:00:00" t-first
-file_at "$today 23:59:59.999999999" $'t\nlast'
-file_at "$tomorrow 00:00:00" future
+file_at "$yesterday" first y-first
+file_at "$yesterday" last y-last
+file_at "$today" first t-first
+file_at "$today" last $'t\nlast'
+file_at "$tomorrow" first future
 run_case logs 0 --from "$yesterday"
 range="$work/logs_${yesterday}_to_$today.zip"
 [[ $(unzip -Z1 "$range" | wc -l) == 4 ]]
@@ -280,29 +284,29 @@ run_case logs 0 --date 2025-04-30
 grep -Fq '変更がない' "$root/stderr"
 [[ $(stat -c %i "$work/logs_2025-04-30.zip") == "$inode" ]]
 printf '2025-04-30/FIRST' > "$logs/2025-04-30/first"
-touch -d '2025-04-30 00:00:00' "$logs/2025-04-30/first"
+touch -d "@$(date -d 2025-04-30 +%s)" "$logs/2025-04-30/first"
 run_case logs 0 --date 2025-04-30
 [[ $(unzip -p "$work/logs_2025-04-30.zip" 2025-04-30/first) == 2025-04-30/FIRST ]]
 echo 'OK  ログの日付指定・期間指定・うるう日・月末・年末年始・当日指定・当日ZIPの保護'
 
 day=2025-12-31
 mv "$logs" "$root/previous-logs"
-file_at "$day 00:00:00" front/logs/mixed/perf/first.csv
-file_at "$day 23:59:59.999999999" 'front/logs/mixed/perf/s u b/last .csv'
-file_at '2026-01-01 00:00:00' front/logs/mixed/perf/after.csv
-file_at '2025-12-30 23:59:59.999999999' front/logs/mixed/perf/before.csv
-file_at "$today 00:00:00" front/logs/mixed/perf/today.csv
-file_at "$day 10:00:00" front/logs/mixed/perf/$'new\nline.csv'
-file_at "$day 10:00:00" front/logs/mixed/outside.csv
-file_at "$day 10:00:00" front/logs/stale/perf/old.csv
-file_at "$today 00:00:00" front/logs/append/perf/deep/append.csv
-file_at "$day 10:00:00" front/logs/removed/perf/old.csv
-file_at "$tomorrow 00:00:00" front/logs/future/perf/future.csv
-file_at "$day 10:00:00" back/logs/stale/perf/old.csv
+file_at "$day" first front/logs/mixed/perf/first.csv
+file_at "$day" last 'front/logs/mixed/perf/s u b/last .csv'
+file_at 2026-01-01 first front/logs/mixed/perf/after.csv
+file_at 2025-12-30 last front/logs/mixed/perf/before.csv
+file_at "$today" first front/logs/mixed/perf/today.csv
+file_at "$day" first front/logs/mixed/perf/$'new\nline.csv'
+file_at "$day" first front/logs/mixed/outside.csv
+file_at "$day" first front/logs/stale/perf/old.csv
+file_at "$today" first front/logs/append/perf/deep/append.csv
+file_at "$day" first front/logs/removed/perf/old.csv
+file_at "$tomorrow" first front/logs/future/perf/future.csv
+file_at "$day" first back/logs/stale/perf/old.csv
 mkdir "$logs/front/logs/mixed/perf/empty"
 # 作成時に当日になったディレクトリの更新日時を過去に戻す。removed だけは、当日ファイルを消した直後の状態にする。
-command -p find "$logs" -depth -type d -exec touch -d "$day 12:00:00" {} +
-touch -d "$today 00:00:00" "$logs/front/logs/removed/perf"
+command -p find "$logs" -depth -type d -exec touch -d "@$(date -d "$day" +%s)" {} +
+touch -d "@$start" "$logs/front/logs/removed/perf"
 rm -rf -- "$work/front" "$work/back" "$front"
 cp -p "$back" "$root/back.zip"
 
