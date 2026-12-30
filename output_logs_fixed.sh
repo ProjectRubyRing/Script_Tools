@@ -5,7 +5,6 @@ unset ZIP ZIPOPT
 
 readonly owner=spfai001
 readonly work=/home/spfai001/work
-readonly output="$work/logs_today.zip"
 stage=
 phase=準備
 SECONDS=0
@@ -44,6 +43,61 @@ cleanup() {
     exit "$status"
 }
 
+usage() {
+    cat <<USAGE
+使い方: bash ${0##*/} [--date YYYY-MM-DD | --from YYYY-MM-DD]
+
+  引数なし            当日更新された通常ファイルを収集する
+                      保存先: $work/logs_today.zip
+  --date YYYY-MM-DD   指定日に更新された通常ファイルだけを収集する
+                      保存先: $work/logs_指定日.zip
+  --from YYYY-MM-DD   指定日から当日までに更新された通常ファイルを収集する
+                      保存先: $work/logs_指定日_to_当日.zip
+  -h, --help          この説明を表示する
+
+更新日は、ファイルの最終更新日時（mtime）と実行環境のタイムゾーンで判定する。
+USAGE
+}
+
+# 指定できる日付は YYYY-MM-DD だけ。yesterday などの相対指定や 2026-02-30 のような存在しない日付は拒否する。
+reject() {
+    printf '[失敗] %s\n\n' "$1" >&2
+    usage >&2
+    exit 2
+}
+
+# 対象は first の 0 時から last の 24 時直前まで。実行中に日付が変わっても範囲は動かさない。
+printf -v today '%(%F)T' -1
+first=$today
+last=$today
+tag=
+if (( $# > 0 )); then
+    case $1 in
+        -h | --help) usage; exit 0 ;;
+        --date | --from) ;;
+        *) reject "使えない引数です: $1" ;;
+    esac
+    if (( $# != 2 )); then
+        reject '--date か --from のどちらか一方に、日付を1つだけ指定してください。'
+    fi
+    first=$2
+    if [[ ! $first =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ || $(date -d "$first" +%F 2> /dev/null) != "$first" ]]; then
+        reject "日付が正しくありません: $first（YYYY-MM-DD 形式の実在する日付を指定してください）"
+    fi
+    if [[ $first > $today ]]; then
+        reject "未来の日付は指定できません: $first（当日は $today）"
+    fi
+    if [[ $1 == --date ]]; then last=$first; fi
+    tag=$first
+    if [[ $first != "$last" ]]; then tag="${first}_to_$last"; fi
+fi
+span="$first に"
+if [[ $first != "$last" ]]; then span="$first から $last までに"; fi
+# -newermt は「より後」。両端を 1 ns 戻し、開始日 0 時以上・終了日の翌日 0 時未満にする。
+period=(-newermt "$first -0.000000001 sec" ! -newermt "$last +1 day -0.000000001 sec")
+# 引数を付けたときは日付入りの別名にし、当日分の logs_today.zip を上書きしない。
+readonly output="$work/logs_${tag:-today}.zip"
+
 echo "ログ収集処理を開始します"
 exec 8> >(heartbeat)
 ticker=$!
@@ -65,8 +119,7 @@ if ! flock -n 9; then
     exit 1
 fi
 stage=$(mktemp -d "$work/.logs.XXXXXXXX")
-printf -v today '%(%F)T' -1
-pending="$stage/logs_today.zip"
+pending="$stage/${output##*/}"
 
 # zip -FS は更新日時とサイズが一致すると旧データを使う。前回の検索開始と同じ秒以降に
 # 状態が変わった入力があれば、更新日時を戻した同サイズの差し替えも含めて作り直す。
@@ -80,15 +133,13 @@ if [[ -f $output && ! -L $output ]]; then
     fi
 fi
 
-progress "[2/4] $today に更新されたファイルを /mnt/logs から検索しています"
+progress "[2/4] ${span}更新されたファイルを /mnt/logs から検索しています"
 # 圧縮中に書き換わった入力を次回に検出できるよう、ZIP完成時刻ではなく検索開始時刻を残す。
 printf -v started '%(%s)T' -1
-# -newermt は「より後」。両端を 1 ns 戻し、当日 0 時以上・翌日 0 時未満にする。
 # zip -@ は行単位なので、改行・復帰文字を含むパスは NUL 区切りで別に渡す。
 # zip には -MM を付けない。検索後にローテーションで消えた入力は警告なしに除外し、
 # 読み取れない入力は従来どおり終了コード 18 で失敗させる。
-find . -type f -newermt "$today -0.000000001 sec" ! -newermt "$today +1 day -0.000000001 sec" \
-    "${check_changes[@]}" \
+find . -type f "${period[@]}" "${check_changes[@]}" \
     \( -path $'*[\r\n]*' -fprint0 "$stage/special" -o -print \) > "$stage/files"
 count=$(wc -l < "$stage/files")
 if [[ -s $stage/special ]]; then
@@ -107,7 +158,7 @@ if [[ -e $stage/changed && ! -s $stage/changed && ! -s $stage/special ]]; then
     # Info-ZIP は -FS で変更がないと --out のファイルを生成しない。
     if [[ ! -e $pending ]]; then unchanged=true; fi
 else
-    progress "[3/4] $count 件を logs_today.zip に圧縮しています"
+    progress "[3/4] $count 件を ${output##*/} に圧縮しています"
     if [[ -s $stage/files ]]; then
         zip -q -nw -y "$pending" -@ < "$stage/files"
     fi
