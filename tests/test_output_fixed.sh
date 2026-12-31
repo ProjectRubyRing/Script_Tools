@@ -96,12 +96,17 @@ run_case logs 0
 printf 'new' > "$logs/start"
 touch -d "@$start" "$logs/start"
 mkdir "$root/vanish"
-printf '#!/bin/bash\nrm -f -- "%s"\nexec "%s" "$@"\n' "$logs/race" "$real_zip" > "$root/vanish/zip"
+vanish_before_zip() {
+    printf '#!/bin/bash\nrm -f -- %q\nexec %q "$@"\n' "$logs/$1" "$real_zip" > "$root/vanish/zip"
+}
+vanish_before_zip race
 chmod +x "$root/vanish/zip"
 PATH="$root/vanish:$PATH" run_case logs 0
 [[ ! -e $logs/race ]]
 [[ $(unzip -Z1 "$daily" | sort | tr '\n' '/') == 'a * [1]/start/' ]]
 [[ $(unzip -p "$daily" start) == new ]]
+grep -Fq '[完了] 2 件' "$root/stderr"
+grep -Fq '1 件は ZIP に格納されませんでした' "$root/stderr"
 cp "$daily" "$root/before.zip"
 mkdir "$root/bin"
 printf '#!/bin/bash\nexit 18\n' > "$root/bin/zip"
@@ -146,6 +151,8 @@ cp "$front" "$root/front.zip"
 PATH="$root/bin:$PATH" run_case perf 18
 cmp "$front" "$root/front.zip"
 cmp "$root/inner.zip" "$work/front/$inner"
+PATH="$root/partial:$PATH" run_case perf 23
+cmp "$front" "$root/front.zip"
 ln -s "$root/front.zip" "$logs/front/logs/a b/perf/link"
 run_case perf 1
 grep -Fq 'シンボリックリンク' "$root/stderr"
@@ -210,6 +217,8 @@ rejected() {
 rejected 2025-12-25
 rejected ''
 rejected --unknown
+rejected --help --date 2025-12-25
+rejected -h extra
 rejected --date=2025-12-25
 rejected --date
 rejected --from
@@ -314,7 +323,8 @@ cp -p "$back" "$root/back.zip"
 run_case perf 12
 [[ $(members "$front") == front_logs_append_perf.zip/front_logs_mixed_perf.zip/front_logs_removed_perf.zip/ ]]
 [[ $(unzip -Z1 "$work/front/front_logs_mixed_perf.zip" | wc -l) == 9 ]]
-unzip -Z1 "$work/front/front_logs_mixed_perf.zip" | grep -Fxq front/logs/mixed/perf/empty/
+# pipefail の下では grep -q の早期終了で unzip が SIGPIPE を受けることがある。
+unzip -Z1 "$work/front/front_logs_mixed_perf.zip" | grep -Fx front/logs/mixed/perf/empty/ > /dev/null
 grep -Fq "back/logs 以下に、$today に更新された perf ディレクトリがない" "$root/stderr"
 grep -Fq '対象の perf がない区分: バック' "$root/stderr"
 printf '%s\n' front/logs/{append,mixed,removed}/perf > "$root/expected"
@@ -334,7 +344,7 @@ unzip -p "$dated" front_logs_mixed_perf.zip | cmp "$inner"
 [[ $(unzip -Z1 "$inner" | wc -l) == 3 ]]
 [[ $(unzip -p "$inner" front/logs/mixed/perf/first.csv) == front/logs/mixed/perf/first.csv ]]
 [[ $(unzip -p "$inner" 'front/logs/mixed/perf/s u b/last .csv') == 'front/logs/mixed/perf/s u b/last .csv' ]]
-unzip -p "$inner" | grep -Fxq 'line.csv'
+unzip -p "$inner" | grep -Fx 'line.csv' > /dev/null
 [[ $(unzip -Z1 "$inner" | grep -cE '/$|before|after|today|outside') == 0 ]]
 
 # --from: 指定日から当日までの通常ファイルを収集し、翌日以降の時刻のものは除く。
@@ -355,7 +365,7 @@ cmp "$work/front/front_logs_mixed_perf.zip" "$root/mixed.zip"
 [[ $(command -p find "$work/front" -maxdepth 1 -name '*.zip' | wc -l) == 3 ]]
 
 # 一覧の作成後に消えたファイルは除外し、圧縮の失敗やリンクの保存先では前回のZIPを残す。
-printf '#!/bin/bash\nrm -f -- "%s"\nexec "%s" "$@"\n' "$logs/front/logs/mixed/perf/first.csv" "$real_zip" > "$root/vanish/zip"
+vanish_before_zip front/logs/mixed/perf/first.csv
 PATH="$root/vanish:$PATH" run_case perf 0 --date "$day"
 [[ $(unzip -Z1 "$inner" | wc -l) == 2 ]]
 cp -p "$dated" "$root/dated.zip"
@@ -367,3 +377,98 @@ run_case perf 1 --date "$day"
 grep -Fq '保存先がシンボリックリンク' "$root/stderr"
 cmp "$dated" "$root/dated.zip"
 echo 'OK  perf の当日ディレクトリ・日付指定・期間指定・保存先の分離・消えた入力・圧縮失敗・リンク'
+
+# 通常名と改行を含む名前は zip に別々に渡される。片方がすべて消えても他方を残す。
+mv "$logs" "$root/previous-rotation"
+file_at "$day" first plain
+file_at "$day" first $'special\nname'
+rotated="$work/logs_$day.zip"
+vanish_before_zip plain
+PATH="$root/vanish:$PATH" run_case logs 0 --date "$day"
+[[ $(unzip -p "$rotated") == $'special\nname' ]]
+grep -Fq '[完了] 1 件' "$root/stderr"
+cp "$rotated" "$root/rotated.zip"
+# xargs 経由の失敗は対象0件と区別し、以前のZIPを残す。
+PATH="$root/bin:$PATH" run_case logs 123 --date "$day"
+cmp "$rotated" "$root/rotated.zip"
+file_at "$day" first plain
+vanish_before_zip $'special\nname'
+PATH="$root/vanish:$PATH" run_case logs 0 --date "$day"
+[[ $(members "$rotated") == plain/ ]]
+cp "$rotated" "$root/rotated.zip"
+vanish_before_zip plain
+PATH="$root/vanish:$PATH" run_case logs 12 --date "$day"
+cmp "$rotated" "$root/rotated.zip"
+grep -Fq '更新しません' "$root/stderr"
+
+# 日付指定時に perf 1か所の全ファイルが消えても、同じ区分の残りと反対側を保存する。
+mv "$work/front/$day" "$root/previous-link"
+file_at "$day" first front/logs/rotate/perf/gone
+file_at "$day" first front/logs/keep/perf/inside/perf/data
+file_at "$day" first back/logs/keep/perf/data
+vanish_before_zip front/logs/rotate/perf/gone
+PATH="$root/vanish:$PATH" run_case perf 0 --date "$day"
+[[ $(members "$dated") == front_logs_keep_perf.zip/front_logs_keep_perf_inside_perf.zip/ ]]
+grep -Fq '[フロント 完了] 2 件' "$root/stderr"
+for name in front_logs_keep_perf.zip front_logs_keep_perf_inside_perf.zip; do
+    [[ $(members "$work/front/$day/$name") == front/logs/keep/perf/inside/perf/data/ ]]
+done
+cp "$dated" "$root/kept.zip"
+file_at "$day" first back/logs/keep/perf/added
+vanish_before_zip front/logs/keep/perf/inside/perf/data
+PATH="$root/vanish:$PATH" run_case perf 12 --date "$day"
+cmp "$dated" "$root/kept.zip"
+grep -Fq '[バック 完了]' "$root/stderr"
+[[ $(members "$work/back/$day/back_logs_keep_perf.zip") == back/logs/keep/perf/added/back/logs/keep/perf/data/ ]]
+echo 'OK  ローテーション後の格納件数、残ったファイルの保存、区分全体が0件になった場合の扱い'
+
+# perf が連続して入れ子になっていても、深い階層の更新は親の perf にも反映する。
+file_at "$today" first front/logs/nest/perf/perf/sub/current
+file_at "$today" first back/logs/keep/perf/current
+command -p find "$logs" -depth -type d -exec touch -d "@$(date -d "$day" +%s)" {} +
+run_case perf 0
+[[ $(members "$front") == front_logs_nest_perf.zip/front_logs_nest_perf_perf.zip/ ]]
+[[ $(members "$back") == back_logs_keep_perf.zip/ ]]
+cp "$front" "$root/nested.zip"
+mv "$logs/front" "$root/outside"
+ln -s "$root/outside" "$logs/front"
+run_case perf 1
+grep -Fq 'シンボリックリンク' "$root/stderr"
+cmp "$front" "$root/nested.zip"
+echo 'OK  入れ子の perf の更新判定と検索開始パスのリンク拒否'
+
+# 空の一覧や、区切り行と同じ文字を含むファイル名で隣の perf と混ざらないこと。
+mv "$logs" "$root/previous-groups"
+day=2025-08-01
+mkdir -p "$logs/front/logs/"{empty1,empty2}/perf
+file_at "$day" first front/logs/one/perf/outer
+special=$'front/logs/one/perf/inner/perf/a\n#\nb'
+file_at "$day" first "$special"
+file_at "$day" first 'front/logs/two/perf/#'
+file_at "$day" first $'back/logs/only/perf/only\r'
+run_case perf 0 --date "$day"
+dated="$home/front_perf_$day.zip"
+[[ $(members "$dated") == front_logs_one_perf.zip/front_logs_one_perf_inner_perf.zip/front_logs_two_perf.zip/ ]]
+[[ $(unzip -p "$work/front/$day/front_logs_one_perf.zip") == "front/logs/one/perf/outer$special" ]]
+[[ $(unzip -p "$work/front/$day/front_logs_one_perf_inner_perf.zip") == "$special" ]]
+[[ $(unzip -p "$work/front/$day/front_logs_two_perf.zip") == 'front/logs/two/perf/#' ]]
+[[ $(unzip -p "$work/back/$day/back_logs_only_perf.zip") == $'back/logs/only/perf/only\r' ]]
+cp "$dated" "$root/grouped.zip"
+mkdir "$root/split-fail"
+printf '#!/bin/bash\nexit 19\n' > "$root/split-fail/csplit"
+chmod +x "$root/split-fail/csplit"
+PATH="$root/split-fail:$PATH" run_case perf 19 --date "$day"
+cmp "$dated" "$root/grouped.zip"
+echo 'OK  一覧を分割した際の格納先、空の一覧、区切り文字を含む名前、分割時のエラー'
+
+# 夏時間の開始日と終了日は長さが異なる。現地時刻で翌日0時の直前までが対象。
+mv "$logs" "$root/previous-dst"
+export TZ='EST5EDT,M3.2.0,M11.1.0'
+for day in 2025-03-09 2025-11-02; do
+    file_at "$day" first "$day/first"
+    file_at "$day" last "$day/last"
+    file_at "$(date -d "$day +1 day" +%F)" first "$day/after"
+    run_case logs 0 --date "$day"
+    [[ $(members "$work/logs_$day.zip") == "$day/first/$day/last/" ]]
+done
+echo 'OK  夏時間が始まる日と終わる日の境界'

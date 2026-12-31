@@ -47,7 +47,7 @@ usage() {
     cat <<USAGE
 使い方: bash ${0##*/} [--date YYYY-MM-DD | --from YYYY-MM-DD]
 
-  引数なし            当日更新された通常ファイルを収集する
+  引数なし            当日に更新された通常ファイルを収集する
                       保存先: $work/logs_today.zip
   --date YYYY-MM-DD   指定日に更新された通常ファイルだけを収集する
                       保存先: $work/logs_指定日.zip
@@ -56,6 +56,8 @@ usage() {
   -h, --help          この説明を表示する
 
 更新日は、ファイルの最終更新日時（mtime）と実行環境のタイムゾーンで判定する。
+--from に当日を指定すると、保存先は --date で当日を指定した場合と同じになる。
+対象が0件の場合は既存の ZIP を残し、終了コード 12 を返す。
 USAGE
 }
 
@@ -66,6 +68,25 @@ reject() {
     exit 2
 }
 
+no_files() {
+    phase="収集できるファイルが0件のため、$output は更新しません。"
+    exit 12
+}
+
+# -MM を付けずに、検索後のローテーションで消えた入力を除外する。
+# 通常名の入力がすべて消えた場合も、改行などを含む名前の一覧があれば処理を続ける。
+zip_regular() {
+    local status
+    zip -q -nw -y -lf "$stage/zip.log" "$@" -@ < "$stage/files" > "$stage/zip.out" || {
+        status=$?
+        if (( status != 12 )); then
+            cat "$stage/zip.out" >&2
+            exit "$status"
+        fi
+        if [[ ! -s $stage/special ]]; then no_files; fi
+    }
+}
+
 # 対象は first の 0 時から last の 24 時直前まで。実行中に日付が変わっても範囲は動かさない。
 printf -v today '%(%F)T' -1
 first=$today
@@ -73,9 +94,12 @@ last=$today
 tag=
 if (( $# > 0 )); then
     case $1 in
-        -h | --help) usage; exit 0 ;;
+        -h | --help)
+            if (( $# != 1 )); then reject '使い方を表示する場合は、-h または --help だけを指定してください。'; fi
+            usage
+            exit 0 ;;
         --date | --from) ;;
-        *) reject "使えない引数です: $1" ;;
+        *) reject "未対応の引数です: $1" ;;
     esac
     if (( $# != 2 )); then
         reject '--date か --from のどちらか一方に、日付を1つだけ指定してください。'
@@ -85,7 +109,7 @@ if (( $# > 0 )); then
         reject "日付が正しくありません: $first（YYYY-MM-DD 形式の実在する日付を指定してください）"
     fi
     if [[ $first > $today ]]; then
-        reject "未来の日付は指定できません: $first（当日は $today）"
+        reject "未来の日付は指定できません: $first（本日は $today です）"
     fi
     if [[ $1 == --date ]]; then last=$first; fi
     tag=$first
@@ -108,11 +132,11 @@ trap 'exit 143' TERM
 
 progress '[1/4] ログの保存先を確認しています'
 cd /mnt/logs
-[[ -d $work ]] || mkdir -p -- "$work"
 if [[ -L $work ]]; then
     printf '保存先がシンボリックリンクです。%s を確認してください。\n' "$work" >&2
     exit 1
 fi
+[[ -d $work ]] || mkdir -p -- "$work"
 exec 9< "$work"
 if ! flock -n 9; then
     printf '保存先をロックできません。ログ収集の重複実行を確認してください。\n' >&2
@@ -133,50 +157,55 @@ if [[ -f $output && ! -L $output ]]; then
     fi
 fi
 
-progress "[2/4] ${span}更新されたファイルを /mnt/logs から検索しています"
+progress "[2/4] /mnt/logs で、${span}更新されたファイルを検索しています"
 # 圧縮中に書き換わった入力を次回に検出できるよう、ZIP完成時刻ではなく検索開始時刻を残す。
 printf -v started '%(%s)T' -1
 # zip -@ は行単位なので、改行・復帰文字を含むパスは NUL 区切りで別に渡す。
-# zip には -MM を付けない。検索後にローテーションで消えた入力は警告なしに除外し、
-# 読み取れない入力は従来どおり終了コード 18 で失敗させる。
-find . -type f "${period[@]}" "${check_changes[@]}" \
-    \( -path $'*[\r\n]*' -fprint0 "$stage/special" -o -print \) > "$stage/files"
-count=$(wc -l < "$stage/files")
-if [[ -s $stage/special ]]; then
-    extra=$(tr -cd '\0' < "$stage/special" | wc -c)
-    count=$((count + extra))
-fi
-if (( count == 0 )); then
-    printf '対象が0件のため、%s は更新しません。\n' "$output" >&2
-    exit 12
-fi
+# 検索と同時に1件につき1バイトを数え、件数のための一覧の読み直しを省く。
+count=$(LC_ALL=C find . -type f "${period[@]}" "${check_changes[@]}" \
+    \( -path $'*[\r\n]*' -fprint0 "$stage/special" -o -fprint "$stage/files" \) -printf x | wc -c)
+if (( count == 0 )); then no_files; fi
 
-unchanged=false
+archive=$pending
 if [[ -e $stage/changed && ! -s $stage/changed && ! -s $stage/special ]]; then
     progress "[3/4] $count 件を前回のZIPと照合しています"
-    zip -q -nw -y -FS "$output" --out "$pending" -@ < "$stage/files"
+    zip_regular -FS "$output" --out "$pending"
     # Info-ZIP は -FS で変更がないと --out のファイルを生成しない。
-    if [[ ! -e $pending ]]; then unchanged=true; fi
+    if [[ ! -e $pending ]]; then archive=$output; fi
 else
-    progress "[3/4] $count 件を ${output##*/} に圧縮しています"
-    if [[ -s $stage/files ]]; then
-        zip -q -nw -y "$pending" -@ < "$stage/files"
-    fi
+    progress "[3/4] 検索で見つかった $count 件を ${output##*/} に圧縮しています"
+    if [[ -s $stage/files ]]; then zip_regular "$pending"; fi
     if [[ -s $stage/special ]]; then
-        xargs -0 zip -q -nw -y "$pending" < "$stage/special"
+        # xargs は子の終了コードを変換するため、対象なし（12）だけは子の中で判定する。
+        xargs -0 bash -c 'zip -q -nw -y "$@" || [[ $? == 12 ]]' zip "$pending" < "$stage/special" >&2
     fi
+    if [[ ! -f $pending ]]; then no_files; fi
 fi
 
-if [[ $unchanged == true ]]; then
+# 通常は zip の集計を使う。複数回に分けて圧縮した場合や件数に差がある場合だけ
+# -sf で完成した ZIP を照合し、検索後に消えたファイルを完了件数から除く。
+result="$count 件"
+if [[ -s $stage/special || ! -s $stage/zip.log || $(< "$stage/zip.log") != *$'\n'"Total $count entries "* ]]; then
+    summary=$(LC_ALL=C zip -q -sf "$archive")
+    if [[ $summary =~ ^Total\ ([0-9]+)\ entries ]]; then
+        stored=${BASH_REMATCH[1]}
+        if (( stored < count )); then
+            printf '検索時の %d 件のうち、%d 件は ZIP に格納されませんでした。\n' "$count" "$((count - stored))" >&2
+        fi
+        result="$stored 件"
+    else
+        result="検索時 $count 件"
+    fi
+fi
+bytes=$(stat -c %s "$archive")
+if [[ $archive == "$output" ]]; then
     progress '[4/4] 変更がないため、前回のZIPをそのまま使用します'
-    bytes=$(stat -c %s "$output")
 else
     progress '[4/4] 所有者とアクセス権を設定して保存しています'
     touch -d "@$started" -- "$pending"
     chmod 600 "$pending"
     chown -h "$owner" "$work" "$pending"
-    bytes=$(stat -c %s "$pending")
     mv -fT -- "$pending" "$output"
 fi
-progress "[完了] $count 件・$bytes バイト  $output"
+progress "[完了] $result・$bytes バイト  $output"
 echo "ログ収集処理を終了します"
